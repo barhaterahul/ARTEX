@@ -312,11 +312,12 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 	if _, err := d.Exec(`DELETE FROM agent_prompt_vars WHERE var_name IN ('EngagementTitle', 'CoverageGaps', 'Now')`); err != nil {
 		return fmt.Errorf("cleanup renamed vars: %w", err)
 	}
-	// Default-on interactive_shell for the runtime agents (planner/worker/mainagent/auto)
+	// Default-on interactive_shell for the execution agents (planner/worker)
 	// ONCE — respects a later user toggle-off (guarded by a settings flag). goals(one-shot
-	// decomposer) stays off. Runs after the column exists (schema applied before seed).
+	// decomposer) and pure orchestrators (mainagent/auto) stay off. Runs after the column
+	// exists (schema applied before seed).
 	if v, _, _ := d.GetSetting("interactive_shell_default_v1"); v != "true" {
-		if _, err := d.Exec(`UPDATE agents SET interactive_shell=true WHERE key IN ('planner','worker','mainagent','auto')`); err != nil {
+		if _, err := d.Exec(`UPDATE agents SET interactive_shell=true WHERE key IN ('planner','worker')`); err != nil {
 			return fmt.Errorf("seed interactive_shell defaults: %w", err)
 		}
 		_ = d.SetSetting("interactive_shell_default_v1", "true")
@@ -359,6 +360,12 @@ ON CONFLICT (name) DO NOTHING`,
 	}
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
+	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
+	if err := d.seedDefaultInterceptRulesV5(); err != nil {
+		return fmt.Errorf("seed intercept rules v5: %w", err)
 	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
@@ -406,7 +413,7 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // declares `mcps: ScopeSentry`, which only takes effect once it's made visible and
 // that MCP is enabled/configured.
 var builtinSkillVisibility = map[string][]string{
-	"api-recon": {"auto", "pentest", "worker"},
+	"api-recon": {"pentest", "worker"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
@@ -432,6 +439,16 @@ ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
 	return nil
 }
 
+// recursiveForceDeletePattern is the v1 rule's recursive-force-delete pattern.
+// The short flags are destructive whether they are combined (-rf, -fr) or
+// written separately (-r -f, -R -f, -f -r), so both spellings match. The old
+// single-token form let the separated spellings through (GHSA-2crf).
+const recursiveForceDeletePattern = `(?i)\brm\b.{0,80}(?:-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|-[a-z]*r[a-z]*(?:\s+-+[a-z][a-z-]*)*?\s+-+[a-z]*f[a-z]*|-[a-z]*f[a-z]*(?:\s+-+[a-z][a-z-]*)*?\s+-+[a-z]*r[a-z]*|--recursive|--no-preserve-root)`
+
+// oldRecursiveForceDeletePattern is the v1 text before GHSA-2crf; the v4 seed
+// rewrites a row that still carries it.
+const oldRecursiveForceDeletePattern = `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`
+
 // seedDefaultInterceptRules inserts built-in safety intercept rules once on
 // first startup. The seed is gated by a settings flag so user edits (disable,
 // delete, re-order) are never overwritten on subsequent restarts.
@@ -454,7 +471,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[built-in] Recursive force delete rm -rf",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`,
+			pattern:  recursiveForceDeletePattern,
 			action:   "deny",
 			message:  "Recursive force delete is forbidden (rm -rf / rm --recursive); it can permanently damage the system or the target machine environment",
 			priority: 100,
@@ -623,6 +640,101 @@ ON CONFLICT DO NOTHING`,
 	return d.SetSetting("intercept_default_rules_v1", "done")
 }
 
+// destructiveSystemCommandsPattern is the v2 "Destructive system commands"
+// pattern with the same separate-flag fix: `rm -r -f /` is as destructive as
+// `rm -rf /` (GHSA-2crf).
+const destructiveSystemCommandsPattern = `(?i)\b(?:rm\s+(?:-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|-[a-z]*r[a-z]*(?:\s+-+[a-z][a-z-]*)*?\s+-+[a-z]*f[a-z]*|-[a-z]*f[a-z]*(?:\s+-+[a-z][a-z-]*)*?\s+-+[a-z]*r[a-z]*)\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`
+
+// oldDestructiveSystemCommandsPattern is the v2 text before GHSA-2crf; the v4
+// seed rewrites a row that still carries it.
+const oldDestructiveSystemCommandsPattern = `(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`
+
+// pipeIntoShellPattern matches a pipeline whose consumer is a shell, or a shell
+// told to read its script from stdin. The text rules read the command as
+// written, so a payload encoded before it reaches the shell
+// (`echo cm0gLXJmIC9kYXRh | base64 -d | sh`) contains no dangerous text while
+// it runs. Asking on the pipe itself closes that without decoding anything: the
+// operator sees the command before it runs and can refuse it.
+//
+// A tool_input regex rule meets two subjects: the input JSON as the model wrote
+// it, for any tool, and for Bash the parsed form, where every simple command is
+// printed with its quotes and backslashes removed and the commands are joined by
+// "; " (pipes, && and || are not kept). Every alternative reads only the value of
+// a "command" key, so a file written with Write or a fetched URL never matches.
+//   - Parsed form: a shell, after optional wrappers (sudo, doas, env, exec,
+//     command, setsid, nohup, busybox, stdbuf, nice, timeout), that is not the
+//     first command and has only options that give it no script (no -c, no
+//     script file), so it reads its script from its input.
+//   - A shell given -s, in any position: it reads its script from its input.
+//   - Raw form, for a line the parser rejects and for the other command tools: a
+//     | that is not part of ||, then the same wrappers and shell.
+//
+// What stays open:
+//   - A script fed without a pipe: sh -c "$(curl x)", eval "$(...)",
+//     bash <(curl x), source <(...), . /dev/stdin, bash < file, and a bare
+//     first shell with a here-document (bash <<EOF).
+//   - A program word built at run time (| $(echo sh), | $SHELL), wrappers not
+//     listed (xargs, chroot, su -c, flock, nsenter, sudo -s, sudo -i) and other
+//     interpreters (python, perl, node).
+//   - The parsed form keeps neither the operator nor the word boundaries, so a
+//     bare shell after ;, && or || also asks (true || sh), and so does a quoted
+//     word that contains "; sh" (ssh host "cd /x; bash").
+//   - Quoted text that spells a pipe into a shell asks on the raw form
+//     (echo 'a | sh;'), and on the parsed form a quoted word that ends in |sh
+//     (echo 'a|sh').
+//   - fish -v asks after a pipe: a short option cluster without c counts as no
+//     script.
+var pipeIntoShellPattern = pipeIntoShellRegex()
+
+// pipeIntoShellRegex assembles pipeIntoShellPattern from named parts.
+func pipeIntoShellRegex() string {
+	const (
+		// The start of the value of a "command" key, and one unit of a JSON string.
+		value = `[{,]\s*"command"\s*:\s*"`
+		unit  = `(?:[^"\\]|\\.)`
+		// Whitespace as written or JSON-escaped, and a word inside the value.
+		ws   = `(?:\s|\\[nrt])`
+		sp   = ws + `+`
+		word = `(?:[^\s"\\;|&]|\\[^nrt])+`
+		dir  = `(?:[^\s"\\;|&()<>]*/)?`
+		// An option of a wrapper, a NAME=value assignment.
+		dash   = `-` + word
+		assign = `[a-z_]\w*=` + word + `?`
+	)
+	opts := func(alts ...string) string {
+		return `(?:` + sp + `(?:` + strings.Join(alts, `|`) + `))*`
+	}
+	valued := func(flags string) string { return flags + sp + word }
+	wrappers := []string{
+		`(?:sudo|doas)` + opts(valued(`-[a-z]*[ugCDhprtTUR]`), valued(`--(?:user|group|chdir|host|prompt|role|type|other-user|chroot|close-from)`), dash, assign),
+		`env` + opts(valued(`-[a-z]*[uC]`), valued(`--(?:unset|chdir)`), dash, assign),
+		`exec` + opts(valued(`-a`), dash),
+		`command` + opts(`-p`),
+		`(?:setsid|nohup)` + opts(dash),
+		`busybox`,
+		`stdbuf` + opts(valued(`-[ioe]`), dash),
+		`nice` + opts(valued(`-n`), dash),
+		`timeout` + opts(valued(`-[ks]`), dash) + sp + `\d[\d.]*[smhd]?`,
+	}
+	wrap := `(?:` + dir + `(?:` + strings.Join(wrappers, `|`) + `)` + sp + `)*`
+	shell := dir + `(?:sh|bash|dash|ash|zsh|ksh|mksh|csh|tcsh|yash|rbash|fish)`
+	// Options that give the shell no script: a short cluster without c, -o or
+	// +o with its name, a lone - or --, and a few long options.
+	noScript := opts(
+		`(?-i:[-+][a-zA-Z]*[oO])`+sp+word,
+		`(?-i:[-+][abd-zA-Z]+)`,
+		`--?`,
+		`--(?:login|norc|noprofile|posix|restricted|verbose)`,
+	)
+	stdinFlag := `(?-i:-[abd-zA-Z]*s[abd-zA-Z]*)`
+	parsed := value + unit + `*;` + ws + `*` + wrap + shell + noScript + ws + `*(?:;|")`
+	stdin := value + `(?:` + unit + `*(?:[;|&({]|\\n))?` + ws + `*` + wrap + shell + noScript + sp + stdinFlag + `(?:[\s;"<>|&)]|\\[nrt])`
+	notPipe := `(?:[^"\\|]|\\.)`
+	raw := value + `(?:` + notPipe + `|\|+` + notPipe + `)*\|(?:&|\\u0026)?` + ws + `*` + wrap + shell + noScript + ws +
+		`*(?:[;&|)<>"#]|\\[nrt]|\\u00(?:26|3[ce])|\d+[<>])`
+	return `(?i)` + parsed + `|` + stdin + `|` + raw
+}
+
 // seedDefaultInterceptRulesV2 migrates the two safety patterns that used to be
 // hard-coded in guard.go (destructive shell + data-exfil pipe) into ordinary
 // intercept rules. Gated by its own flag so it also lands on DBs that already ran
@@ -644,7 +756,7 @@ func (d *DB) seedDefaultInterceptRulesV2() error {
 	}{
 		{
 			name:     "[built-in] Destructive system commands",
-			pattern:  `(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`,
+			pattern:  destructiveSystemCommandsPattern,
 			action:   "deny",
 			message:  "Destructive command rejected (rm -rf / / mkfs / dd / fork bomb / shutdown-reboot / overwriting disk devices)",
 			enabled:  true,
@@ -704,4 +816,53 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// seedDefaultInterceptRulesV4 corrects the two seeded recursive-force-delete
+// patterns in place. Both required the recursive and the force flag in one
+// token, so `rm -r -f /`, `rm -R -f /` and `rm -f -r /` passed (GHSA-2crf). The
+// v1/v2 seed literals are corrected for fresh installs; editing them reaches no
+// database that already ran those seeds, so this version rewrites the rows an
+// older install has. A row whose pattern no longer equals the old seed was
+// edited by the operator and is left alone (the seed never overwrites edits).
+func (d *DB) seedDefaultInterceptRulesV4() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
+		return nil
+	}
+	updates := []struct{ name, old, new string }{
+		{"[built-in] Recursive force delete rm -rf", oldRecursiveForceDeletePattern, recursiveForceDeletePattern},
+		{"[built-in] Destructive system commands", oldDestructiveSystemCommandsPattern, destructiveSystemCommandsPattern},
+	}
+	for _, u := range updates {
+		if _, err := d.Exec(`UPDATE intercept_rules SET pattern=$1 WHERE name=$2 AND pattern=$3`, u.new, u.name, u.old); err != nil {
+			return fmt.Errorf("rule %q: %w", u.name, err)
+		}
+	}
+	return d.SetSetting("intercept_default_rules_v4", "done")
+}
+
+// seedDefaultInterceptRulesV5 adds the pipe-into-a-shell approval rule. It is an
+// ask, not a deny: piping a legitimate installer into a shell is common, but the
+// shell runs whatever the producer writes, so the operator should see the
+// command before it runs. The ask times out to deny so an unattended task cannot
+// wait on it forever. Own flag so it also lands on DBs that already ran v1-v4.
+// Priority 75 keeps it below every built-in deny rule: the first matching rule
+// decides, so an ask above them would turn `curl -XDELETE ... | sh` from a deny
+// into an ask.
+func (d *DB) seedDefaultInterceptRulesV5() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v5"); v == "done" {
+		return nil
+	}
+	const name = "[built-in] Pipe into a shell"
+	if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+SELECT $1, true, 75, 'tool_input', 'regex', $2, 'ask', $3, true, 1800, 'deny'
+WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
+		name,
+		pipeIntoShellPattern,
+		"Approval needed: a shell reads its script from a pipe or another stream, so it runs whatever the producer writes. An encoded payload can hide a destructive command; approve only when you have read the command.",
+	); err != nil {
+		return fmt.Errorf("rule %q: %w", name, err)
+	}
+	return d.SetSetting("intercept_default_rules_v5", "done")
 }
